@@ -1,0 +1,662 @@
+namespace biolabrun;
+
+/// This SDK's version, sent in the User-Agent header.
+pub const VERSION: str = "0.1.0"
+
+/// Address of the live API, biolab.run. The default.
+pub const LIVE_BASE_URL: str = "https://api.biolab.run/v1"
+
+/// Address of the test API, test.biolab.run.
+pub const TEST_BASE_URL: str = "https://test.biolab.run/api/public/v1"
+
+/// The API serves at most 16 MiB per ranged download.
+pub const MAX_RANGE_BYTES: u64 = 16777216
+
+/// A client for the BioLab.run public API.
+///
+/// Records come back as the API's JSON text, field for field, so a field a newer server adds
+/// reaches you without an SDK update. Decode them with `std.json.decode<T>` into your own
+/// `@derive(std.Json)` structs, or read fields with `std.json.Cursor`.
+pub struct Client {
+    /// The API address, without a trailing slash.
+    pub base_url: str,
+    /// Retries after 429, 500, 502, 503 and 504; 0 turns them off.
+    pub max_retries: u64 = 3,
+    /// Milliseconds each request may take, body included.
+    pub timeout_ms: u64 = 60000,
+    // Private, and Client derives no Show, so the key cannot be printed by accident.
+    priv api_key: str,
+}
+
+/// One page of a list. Pass `next` as `after` for the following page.
+pub struct Page {
+    /// Each record's JSON text.
+    pub data: Vec<str>,
+    /// None on the last page.
+    pub next: Option<str>,
+    /// For events only: the newest event id, to poll from next time.
+    pub last: Option<str>,
+}
+
+/// A client for the live API with this key.
+pub fn Client.new(api_key: str) -> Client fails { Error } {
+    if api_key.is_empty() { fail .Config { message: "the API key is empty" } }
+    Client { base_url: LIVE_BASE_URL.clone(), api_key: api_key.clone() }
+}
+
+/// A client with the key from BIOLAB_API_KEY, or with `use_test` true, BIOLAB_TEST_API_KEY and the
+/// test API.
+pub fn Client.from_env(use_test: bool) -> Client needs { std.sys.Env } fails { Error } {
+    let name = if use_test { "BIOLAB_TEST_API_KEY" } else { "BIOLAB_API_KEY" }
+    let key = std.sys.Env.var(name) ?? ""
+    if key.is_empty() { fail .Config { message: "no API key: pass one or set $name" } }
+    let base = if use_test { TEST_BASE_URL.clone() } else { LIVE_BASE_URL.clone() }
+    Client { base_url: base, api_key: key }
+}
+
+/// The same client talking to another address, such as the test API.
+pub fn Client.with_base_url(move c: Client, url: str) -> Client {
+    let trimmed = url.clone()
+    loop (t: str = trimmed) {
+        if t.ends_with("/") { continue(t[0..t.len() - 1].clone()) }
+        return Client { base_url: t, max_retries: c.max_retries, timeout_ms: c.timeout_ms, api_key: c.api_key }
+    }
+}
+
+/// The same client with another retry limit.
+pub fn Client.with_max_retries(move c: Client, n: u64) -> Client {
+    Client { base_url: c.base_url, max_retries: n, timeout_ms: c.timeout_ms, api_key: c.api_key }
+}
+
+/// The same client with another per-request timeout, in milliseconds.
+pub fn Client.with_timeout_ms(move c: Client, ms: u64) -> Client {
+    Client { base_url: c.base_url, max_retries: c.max_retries, timeout_ms: ms, api_key: c.api_key }
+}
+
+// ------------------------------------------------------------------ helpers
+
+priv fn seg(x: str) -> str {
+    // Encodes '/' and '?' too, so an id or run number cannot change the route.
+    let s: str = ""
+    std.url.encode_component(mut s, x)
+    s
+}
+
+priv fn project_path(ws_id: str, prj_id: str) -> str {
+    "/workspaces/${seg(ws_id)}/projects/${seg(prj_id)}"
+}
+
+priv fn push_param(mut q: str, key: str, value: str) {
+    if q.is_empty() { q.push("?") } else { q.push("&") }
+    q.push(key)
+    q.push("=")
+    std.url.encode_component(mut q, value)
+}
+
+priv fn paging(limit: Option<u64>, after: Option<str>) -> str {
+    let q: str = ""
+    if limit is .Some(n) { push_param(mut q, "limit", "$n") }
+    if after is .Some(a) { push_param(mut q, "after", a) }
+    q
+}
+
+priv fn json_string(x: str) -> str {
+    let b = std.bytes.Bytes.new()
+    std.json.push_str_with(mut b, x, std.json.PutStrOptions {})
+    b.to_str() ?? "\"\""
+}
+
+priv fn is_retry_status(status: u16) -> bool {
+    status == 429u16 || status == 500u16 || status == 502u16 || status == 503u16 || status == 504u16
+}
+
+priv fn delay_ms(attempt: u64, resp: http.ClientResponse) -> u64 {
+    if resp.header("Retry-After") is .Some(given) {
+        let secs: Option<u64> = try std.num.parse_u64(given.trim())
+        if secs is .Some(n) { return std.num.min(n, 3600u64) * 1000 }
+    }
+    // Jitter would keep many clients from retrying in step; Blood's random source needs a
+    // capability this package does not ask callers for, so the wait is the plain doubling.
+    let ms = 500 * (1 << std.num.min(attempt, 4u64))
+    std.num.min(ms, 8000u64)
+}
+
+priv fn api_error(resp: http.ClientResponse) -> Error {
+    let body = resp.text() ?? ""
+    let request_id = resp.header("X-Request-Id")
+    try { parse_api_error(resp.status, body, request_id.clone())? } catch {
+        std.json.Bad { .. } => Error.Api {
+            status: resp.status,
+            code: "http_${resp.status}",
+            message: "HTTP ${resp.status}",
+            field: .None,
+            request_id,
+        },
+    }
+}
+
+priv fn parse_api_error(status: u16, body: str, header_id: Option<str>) -> Error fails { std.json.Bad } {
+    let e = std.json.Cursor.new(std.bytes.of_str(body)).field("error")?
+    let body_id = e.opt_str("requestId")?
+    Error.Api {
+        status,
+        code: e.str_or("code", "http_$status")?,
+        message: e.str_or("message", "HTTP $status")?,
+        field: e.opt_str("field")?,
+        request_id: if body_id.is_some() { body_id } else { header_id },
+    }
+}
+
+priv fn Client.send(
+    c: Client,
+    method: http.Method,
+    path: str,
+    body: Option<str>,
+    range: Option<str>,
+    idempotency_key: Option<str>,
+    repeat_safe: bool,
+) -> http.ClientResponse needs { http.Client, std.sys.Clock } fails { Error } {
+    let url = "${c.base_url}$path"
+    // A POST or PATCH is repeated only when the server cannot act twice: the caller gave an
+    // idempotency key, or the API documents the operation as safe to repeat.
+    let retryable = method is .Get || method is .Put || method is .Delete || idempotency_key.is_some() || repeat_safe
+    loop (attempt: u64 = 0) {
+        let req = try {
+            let r = http.ClientRequest.new(method, url.clone())
+                .with_bearer(c.api_key)?
+                .with_header("Accept", "application/json")?
+                .with_header("User-Agent", "biolab-sdk-blood/$VERSION")?
+                .with_timeout(http.ClientTimeout { total_ms: c.timeout_ms })
+                .with_max_response_bytes(MAX_RANGE_BYTES + 1048576)
+            let r2 = if body is .Some(b) { r.with_json_body(b) } else { r }
+            let r3 = if range is .Some(v) { r2.with_header("Range", v)? } else { r2 }
+            if idempotency_key is .Some(k) { r3.with_header("Idempotency-Key", k)? } else { r3 }
+        } catch {
+            _ => fail .Config { message: "a header value is not allowed (check the API key and idempotency key)" },
+        }
+        let resp = try { http.Client.execute(req)? } catch {
+            err => fail .Network { message: "$path: ${describe(err)}" },
+        }
+        if resp.status >= 200u16 && resp.status < 300u16 { return resp }
+        if retryable && is_retry_status(resp.status) && attempt < c.max_retries {
+            std.time.sleep(std.time.millis(delay_ms(attempt, resp).to_i64()))
+            continue(attempt + 1)
+        }
+        fail api_error(resp)
+    }
+}
+
+priv fn describe(err: http.ClientError) -> str {
+    match err {
+        .Request { kind, .. } => std.text.show(kind),
+        .Response { status, .. } => "unexpected answer ${status}",
+    }
+}
+
+priv fn Client.get_json(c: Client, path: str) -> str needs { http.Client, std.sys.Clock } fails { Error } {
+    let resp = c.send(.Get, path, .None, .None, .None, false)?
+    resp.text() ?? fail .Protocol { message: "the API's answer is not text" }
+}
+
+priv fn Client.write_json(
+    c: Client,
+    method: http.Method,
+    path: str,
+    body: Option<str>,
+    idempotency_key: Option<str>,
+    repeat_safe: bool,
+) -> str needs { http.Client, std.sys.Clock } fails { Error } {
+    let resp = c.send(method, path, body, .None, idempotency_key, repeat_safe)?
+    resp.text() ?? fail .Protocol { message: "the API's answer is not text" }
+}
+
+priv fn page_of(text: str) -> Page fails { Error } {
+    let parsed: Option<Page> = try page_parse(text)
+    parsed ?? fail .Protocol { message: "the API's list answer is not a page" }
+}
+
+priv fn page_parse(text: str) -> Page fails { std.json.Bad } {
+    let c = std.json.Cursor.new(std.bytes.of_str(text))
+    let data: Vec<str> = []
+    let items = c.field("data")?
+    loop {
+        let .Some(it) = items.next_elem()? else { break }
+        data.push(std.text.from_utf8_slice(it.raw()?) ?? "")
+        continue
+    }
+    Page { data, next: c.opt_str("next")?, last: c.opt_str("last")? }
+}
+
+// Follows `next` from the first page of `path`, whose query may already hold other
+// parameters, until the last page.
+priv fn Client.collect(c: Client, path: str, query: str, start: Option<str>) -> Vec<str> needs { http.Client, std.sys.Clock } fails { Error } {
+    let all: Vec<str> = []
+    loop (after: Option<str> = start.clone()) {
+        let q = query.clone()
+        if after is .Some(a) { push_param(mut q, "after", a) }
+        let page = page_of(c.get_json("$path$q")?)?
+        for item in page.data { all.push(item.clone()) }
+        let .Some(n) = page.next else { return all }
+        if after is .Some(p) { if p == n { fail .Protocol { message: "the API returned the same page cursor twice" } } }
+        continue(.Some(n))
+    }
+}
+
+// ------------------------------------------------------------------ account
+
+/// Which organisation and key this is.
+///
+/// operationId: me
+pub fn Client.me(c: Client) -> str needs { http.Client, std.sys.Clock } fails { Error } {
+    c.get_json("/me")?
+}
+
+// ------------------------------------------------------------------ workspaces
+
+/// One page of workspaces. `limit` is 1 to 100.
+///
+/// operationId: listWorkspaces
+pub fn Client.list_workspaces(c: Client, limit: Option<u64>, after: Option<str>) -> Page needs { http.Client, std.sys.Clock } fails { Error } {
+    page_of(c.get_json("/workspaces${paging(limit, after)}")?)?
+}
+
+/// Every workspace, following `next` until the last page.
+pub fn Client.list_workspaces_all(c: Client) -> Vec<str> needs { http.Client, std.sys.Clock } fails { Error } {
+    c.collect("/workspaces", "", .None)?
+}
+
+/// One workspace by id.
+///
+/// operationId: getWorkspace
+pub fn Client.get_workspace(c: Client, ws_id: str) -> str needs { http.Client, std.sys.Clock } fails { Error } {
+    c.get_json("/workspaces/${seg(ws_id)}")?
+}
+
+// ------------------------------------------------------------------ projects
+
+/// One page of a workspace's projects.
+///
+/// operationId: listProjects
+pub fn Client.list_projects(c: Client, ws_id: str, limit: Option<u64>, after: Option<str>) -> Page needs { http.Client, std.sys.Clock } fails { Error } {
+    page_of(c.get_json("/workspaces/${seg(ws_id)}/projects${paging(limit, after)}")?)?
+}
+
+/// Every project of a workspace.
+pub fn Client.list_projects_all(c: Client, ws_id: str) -> Vec<str> needs { http.Client, std.sys.Clock } fails { Error } {
+    c.collect("/workspaces/${seg(ws_id)}/projects", "", .None)?
+}
+
+/// One project by id.
+///
+/// operationId: getProject
+pub fn Client.get_project(c: Client, ws_id: str, prj_id: str) -> str needs { http.Client, std.sys.Clock } fails { Error } {
+    c.get_json(project_path(ws_id, prj_id))?
+}
+
+// ------------------------------------------------------------------ samples
+
+/// One page of a project's samples.
+///
+/// operationId: listSamples
+pub fn Client.list_samples(c: Client, ws_id: str, prj_id: str, limit: Option<u64>, after: Option<str>) -> Page needs { http.Client, std.sys.Clock } fails { Error } {
+    page_of(c.get_json("${project_path(ws_id, prj_id)}/samples${paging(limit, after)}")?)?
+}
+
+/// Every sample of a project.
+pub fn Client.list_samples_all(c: Client, ws_id: str, prj_id: str) -> Vec<str> needs { http.Client, std.sys.Clock } fails { Error } {
+    c.collect("${project_path(ws_id, prj_id)}/samples", "", .None)?
+}
+
+/// Register an opaque sample accession (never a patient identifier). Repeating the same code
+/// returns the existing sample with `created` false, so it is retried like a GET. `analysis` is
+/// `Exome`, `Genome` or `Re-annotation`.
+///
+/// operationId: registerSample
+pub fn Client.register_sample(
+    c: Client,
+    ws_id: str,
+    prj_id: str,
+    code: str,
+    analysis: Option<str>,
+    idempotency_key: Option<str>,
+) -> str needs { http.Client, std.sys.Clock } fails { Error } {
+    let body: str = "{\"code\":${json_string(code)}"
+    if analysis is .Some(a) { body.push(",\"analysis\":${json_string(a)}") }
+    body.push("}")
+    c.write_json(.Post, "${project_path(ws_id, prj_id)}/samples", .Some(body), idempotency_key, true)?
+}
+
+/// Find a sample by its exact accession.
+///
+/// operationId: getSampleByCode
+pub fn Client.get_sample_by_code(c: Client, ws_id: str, prj_id: str, code: str) -> str needs { http.Client, std.sys.Clock } fails { Error } {
+    let q: str = ""
+    push_param(mut q, "code", code)
+    c.get_json("${project_path(ws_id, prj_id)}/samples/by-code$q")?
+}
+
+// ------------------------------------------------------------------ files
+
+/// One page of a project's files in `area` (`result` or `drive`).
+///
+/// operationId: listFiles
+pub fn Client.list_files(
+    c: Client,
+    ws_id: str,
+    prj_id: str,
+    area: str,
+    prefix: Option<str>,
+    limit: Option<u64>,
+    after: Option<str>,
+) -> Page needs { http.Client, std.sys.Clock } fails { Error } {
+    let q: str = ""
+    push_param(mut q, "area", area)
+    if prefix is .Some(p) { push_param(mut q, "prefix", p) }
+    if limit is .Some(n) { push_param(mut q, "limit", "$n") }
+    if after is .Some(a) { push_param(mut q, "after", a) }
+    page_of(c.get_json("${project_path(ws_id, prj_id)}/files$q")?)?
+}
+
+/// Every file in a project's area.
+pub fn Client.list_files_all(c: Client, ws_id: str, prj_id: str, area: str, prefix: Option<str>) -> Vec<str> needs { http.Client, std.sys.Clock } fails { Error } {
+    let q: str = ""
+    push_param(mut q, "area", area)
+    if prefix is .Some(p) { push_param(mut q, "prefix", p) }
+    c.collect("${project_path(ws_id, prj_id)}/files", q, .None)?
+}
+
+/// A file's size, generation and CRC32C.
+///
+/// operationId: statFile
+pub fn Client.stat_file(c: Client, ws_id: str, prj_id: str, area: str, path: str) -> str needs { http.Client, std.sys.Clock } fails { Error } {
+    let q: str = ""
+    push_param(mut q, "area", area)
+    push_param(mut q, "path", path)
+    c.get_json("${project_path(ws_id, prj_id)}/files/stat$q")?
+}
+
+/// A signed download link for one file. The link is a secret until it expires.
+///
+/// operationId: linkFile
+pub fn Client.link_file(c: Client, ws_id: str, prj_id: str, area: str, path: str, expires_minutes: Option<u64>) -> str needs { http.Client, std.sys.Clock } fails { Error } {
+    let q: str = ""
+    push_param(mut q, "area", area)
+    push_param(mut q, "path", path)
+    if expires_minutes is .Some(m) { push_param(mut q, "expiresMinutes", "$m") }
+    c.get_json("${project_path(ws_id, prj_id)}/files/link$q")?
+}
+
+/// Bytes `start` to `end` inclusive of one generation of a file, at most 16 MiB. Use
+/// `download_to` for a whole file.
+///
+/// operationId: downloadFile
+pub fn Client.download_file(
+    c: Client,
+    ws_id: str,
+    prj_id: str,
+    area: str,
+    path: str,
+    generation: str,
+    start: u64,
+    end: u64,
+) -> Vec<u8> needs { http.Client, std.sys.Clock } fails { Error } {
+    if end < start { fail .Config { message: "the byte range must have start <= end" } }
+    let wanted = end - start + 1
+    if wanted > MAX_RANGE_BYTES { fail .Config { message: "a byte range can be at most 16 MiB" } }
+    let q: str = ""
+    push_param(mut q, "area", area)
+    push_param(mut q, "path", path)
+    push_param(mut q, "generation", generation)
+    let resp = c.send(.Get, "${project_path(ws_id, prj_id)}/files/download$q", .None, .Some("bytes=$start-$end"), .None, false)?
+    // A 200 is the whole object; accept it only when it is exactly the range asked for.
+    if resp.status != 206u16 && !(resp.status == 200u16 && start == 0 && resp.body.len() == wanted) {
+        fail .Protocol { message: "expected a 206 partial answer, got ${resp.status}" }
+    }
+    if resp.body.len() > wanted { fail .Protocol { message: "the API sent more bytes than the range asked for" } }
+    resp.body.clone()
+}
+
+/// Download a whole file to `dest` and check its CRC32C; returns the file's metadata.
+///
+/// Every range is pinned to the generation `stat_file` reported, so a file replaced
+/// mid-download fails rather than mixing versions. The file is held in memory and written only
+/// once the checksum matches, so in this experimental version keep it to files that fit in
+/// memory, or use `link_file`.
+pub fn Client.download_to(
+    c: Client,
+    ws_id: str,
+    prj_id: str,
+    area: str,
+    path: str,
+    dest: str,
+    chunk_size: u64,
+) -> str needs { http.Client, std.sys.Clock, std.sys.Fs } fails { Error } {
+    if chunk_size == 0 || chunk_size > MAX_RANGE_BYTES { fail .Config { message: "chunk_size must be between 1 byte and 16 MiB" } }
+    let info = c.stat_file(ws_id, prj_id, area, path)?
+    let meta: Option<(u64, str, Option<str>)> = try stat_fields(info)
+    let .Some((size, generation, expected)) = meta else { fail .Protocol { message: "the API did not report the file's generation and size" } }
+    let out = std.bytes.Bytes.with_capacity(size)
+    let crc: u32 = 0u32
+    loop (offset: u64 = 0) {
+        if offset >= size { break }
+        let end = std.num.min(offset + chunk_size, size) - 1
+        let data = c.download_file(ws_id, prj_id, area, path, generation, offset, end)?
+        if data.is_empty() { fail .Protocol { message: "the API sent no bytes at offset $offset" } }
+        crc = std.hash.crc32c_from(crc, data)
+        out.push_bytes(data)
+        continue(offset + data.len())
+    }
+    let actual = crc32c_hex(crc)
+    if expected is .Some(want) {
+        if want != actual { fail .Checksum { expected: want, actual } }
+    }
+    try { std.sys.Fs.write(dest, std.bytes.Bytes.into_vec(move out))? } catch {
+        std.sys.IoError { .. } => fail .Io { message: "cannot write $dest" },
+    }
+    info
+}
+
+priv fn stat_fields(info: str) -> (u64, str, Option<str>) fails { std.json.Bad } {
+    let c = std.json.Cursor.new(std.bytes.of_str(info))
+    (c.field("size")?.as_u64()?, c.field("generation")?.as_str()?, c.opt_str("crc32c")?)
+}
+
+// ------------------------------------------------------------------ uploads
+
+priv fn upload_body(
+    area: str,
+    size: u64,
+    crc32c: str,
+    sha256: str,
+    path: Option<str>,
+    code: Option<str>,
+    name: Option<str>,
+    transfer_id: Option<str>,
+) -> str fails { Error } {
+    let b: str = "{\"area\":${json_string(area)},\"size\":$size,\"crc32c\":${json_string(crc32c)},\"sha256\":${json_string(sha256)}"
+    if area == "drive" {
+        let .Some(p) = path else { fail .Config { message: "a drive upload needs path" } }
+        b.push(",\"path\":${json_string(p)}")
+    } else if area == "sample" {
+        let .Some(cd) = code else { fail .Config { message: "a sample upload needs code and name" } }
+        let .Some(nm) = name else { fail .Config { message: "a sample upload needs code and name" } }
+        b.push(",\"code\":${json_string(cd)},\"name\":${json_string(nm)}")
+    } else {
+        fail .Config { message: "area must be \"drive\" or \"sample\"" }
+    }
+    if transfer_id is .Some(t) { b.push(",\"transferId\":${json_string(t)}") }
+    b.push("}")
+    b
+}
+
+/// The file an upload is about. A drive upload gives `path`; a sample FASTQ gives `code` and
+/// `name`. `crc32c` and `sha256` are lowercase hex of the whole file.
+pub struct UploadFile {
+    /// `drive` or `sample`.
+    pub area: str,
+    /// Size in bytes.
+    pub size: u64,
+    /// CRC32C of the whole file, lowercase hex.
+    pub crc32c: str,
+    /// SHA-256 of the whole file, lowercase hex.
+    pub sha256: str,
+    /// Drive path, for a drive upload.
+    pub path: Option<str> = .None,
+    /// The sample's accession, for a sample upload.
+    pub code: Option<str> = .None,
+    /// FASTQ file name, for a sample upload.
+    pub name: Option<str> = .None,
+}
+
+/// Start, or recover, a resumable upload. The answer's `sessionUrl` is a secret storage address:
+/// send the bytes there yourself (that PUT is not in this SDK version) and never send the API
+/// key to it.
+///
+/// operationId: startUpload
+pub fn Client.start_upload(c: Client, ws_id: str, prj_id: str, f: UploadFile, idempotency_key: Option<str>) -> str needs { http.Client, std.sys.Clock } fails { Error } {
+    let body = upload_body(f.area, f.size, f.crc32c, f.sha256, f.path.clone(), f.code.clone(), f.name.clone(), .None)?
+    c.write_json(.Post, "${project_path(ws_id, prj_id)}/uploads/start", .Some(body), idempotency_key, true)?
+}
+
+/// Recover an upload's progress; carry on from the answer's `offset`.
+///
+/// operationId: resumeUpload
+pub fn Client.resume_upload(c: Client, ws_id: str, prj_id: str, f: UploadFile, transfer_id: str, idempotency_key: Option<str>) -> str needs { http.Client, std.sys.Clock } fails { Error } {
+    let body = upload_body(f.area, f.size, f.crc32c, f.sha256, f.path.clone(), f.code.clone(), f.name.clone(), .Some(transfer_id.clone()))?
+    c.write_json(.Post, "${project_path(ws_id, prj_id)}/uploads/resume", .Some(body), idempotency_key, true)?
+}
+
+/// Confirm that every byte arrived; the API checks size and CRC32C.
+///
+/// operationId: confirmUpload
+pub fn Client.confirm_upload(c: Client, ws_id: str, prj_id: str, f: UploadFile, transfer_id: str, idempotency_key: Option<str>) -> str needs { http.Client, std.sys.Clock } fails { Error } {
+    let body = upload_body(f.area, f.size, f.crc32c, f.sha256, f.path.clone(), f.code.clone(), f.name.clone(), .Some(transfer_id.clone()))?
+    c.write_json(.Post, "${project_path(ws_id, prj_id)}/uploads/confirm", .Some(body), idempotency_key, true)?
+}
+
+// ------------------------------------------------------------------ runs
+
+/// One page of a project's pipeline runs, newest first.
+///
+/// operationId: listRuns
+pub fn Client.list_runs(c: Client, ws_id: str, prj_id: str, limit: Option<u64>, after: Option<str>) -> Page needs { http.Client, std.sys.Clock } fails { Error } {
+    page_of(c.get_json("${project_path(ws_id, prj_id)}/runs${paging(limit, after)}")?)?
+}
+
+/// Every run of a project, newest first.
+pub fn Client.list_runs_all(c: Client, ws_id: str, prj_id: str) -> Vec<str> needs { http.Client, std.sys.Clock } fails { Error } {
+    c.collect("${project_path(ws_id, prj_id)}/runs", "", .None)?
+}
+
+/// A pipeline run by its number, for example `R-0003`.
+///
+/// operationId: getRun
+pub fn Client.get_run(c: Client, run_ref: str) -> str needs { http.Client, std.sys.Clock } fails { Error } {
+    c.get_json("/runs/${seg(run_ref)}")?
+}
+
+// ------------------------------------------------------------------ events
+
+/// One page of events, oldest first. Keep `last` to poll for newer ones.
+///
+/// operationId: listEvents
+pub fn Client.list_events(c: Client, limit: Option<u64>, after: Option<str>, event_type: Option<str>) -> Page needs { http.Client, std.sys.Clock } fails { Error } {
+    let q = paging(limit, after)
+    if event_type is .Some(t) { push_param(mut q, "type", t) }
+    page_of(c.get_json("/events$q")?)?
+}
+
+/// Every event after `after`, oldest first.
+pub fn Client.list_events_all(c: Client, after: Option<str>, event_type: Option<str>) -> Vec<str> needs { http.Client, std.sys.Clock } fails { Error } {
+    let q: str = ""
+    if event_type is .Some(t) { push_param(mut q, "type", t) }
+    c.collect("/events", q, after)?
+}
+
+// ------------------------------------------------------------------ webhooks
+
+/// One page of webhook endpoints.
+///
+/// operationId: listWebhooks
+pub fn Client.list_webhooks(c: Client, limit: Option<u64>, after: Option<str>) -> Page needs { http.Client, std.sys.Clock } fails { Error } {
+    page_of(c.get_json("/webhooks${paging(limit, after)}")?)?
+}
+
+/// Every webhook endpoint.
+pub fn Client.list_webhooks_all(c: Client) -> Vec<str> needs { http.Client, std.sys.Clock } fails { Error } {
+    c.collect("/webhooks", "", .None)?
+}
+
+/// Add a webhook endpoint. Store `secret` from the answer now: the API shows it only once.
+/// `events` and `links_json` are JSON text, for example `["run.finished"]` and
+/// `{"workspaceIds":["ws_1"]}`.
+///
+/// operationId: createWebhook
+pub fn Client.create_webhook(
+    c: Client,
+    name: str,
+    url: str,
+    events_json: str,
+    links_json: Option<str>,
+    idempotency_key: Option<str>,
+) -> str needs { http.Client, std.sys.Clock } fails { Error } {
+    let body: str = "{\"name\":${json_string(name)},\"url\":${json_string(url)},\"events\":$events_json"
+    if links_json is .Some(l) { body.push(",\"links\":$l") }
+    body.push("}")
+    c.write_json(.Post, "/webhooks", .Some(body), idempotency_key, false)?
+}
+
+/// One webhook endpoint by id.
+///
+/// operationId: getWebhook
+pub fn Client.get_webhook(c: Client, whk_id: str) -> str needs { http.Client, std.sys.Clock } fails { Error } {
+    c.get_json("/webhooks/${seg(whk_id)}")?
+}
+
+/// Change a webhook endpoint. `change_json` holds only the fields to change, for example
+/// `{"enabled":false}`.
+///
+/// operationId: updateWebhook
+pub fn Client.update_webhook(c: Client, whk_id: str, change_json: str, idempotency_key: Option<str>) -> str needs { http.Client, std.sys.Clock } fails { Error } {
+    c.write_json(.Patch, "/webhooks/${seg(whk_id)}", .Some(change_json.clone()), idempotency_key, false)?
+}
+
+/// Delete a webhook endpoint.
+///
+/// operationId: deleteWebhook
+pub fn Client.delete_webhook(c: Client, whk_id: str) needs { http.Client, std.sys.Clock } fails { Error } {
+    let _ = c.send(.Delete, "/webhooks/${seg(whk_id)}", .None, .None, .None, false)?
+}
+
+/// Send a `webhook.test` event to the endpoint now.
+///
+/// operationId: sendTestEvent
+pub fn Client.send_test_event(c: Client, whk_id: str, idempotency_key: Option<str>) -> str needs { http.Client, std.sys.Clock } fails { Error } {
+    c.write_json(.Post, "/webhooks/${seg(whk_id)}/test", .None, idempotency_key, false)?
+}
+
+/// Make a new signing secret, shown this once in `secret`.
+///
+/// operationId: rotateWebhookSecret
+pub fn Client.rotate_webhook_secret(c: Client, whk_id: str, idempotency_key: Option<str>) -> str needs { http.Client, std.sys.Clock } fails { Error } {
+    c.write_json(.Post, "/webhooks/${seg(whk_id)}/rotate-secret", .None, idempotency_key, false)?
+}
+
+/// One page of an endpoint's deliveries, newest first.
+///
+/// operationId: listDeliveries
+pub fn Client.list_deliveries(c: Client, whk_id: str, limit: Option<u64>, after: Option<str>) -> Page needs { http.Client, std.sys.Clock } fails { Error } {
+    page_of(c.get_json("/webhooks/${seg(whk_id)}/deliveries${paging(limit, after)}")?)?
+}
+
+/// Every delivery of an endpoint.
+pub fn Client.list_deliveries_all(c: Client, whk_id: str) -> Vec<str> needs { http.Client, std.sys.Clock } fails { Error } {
+    c.collect("/webhooks/${seg(whk_id)}/deliveries", "", .None)?
+}
+
+/// Deliver an event to the endpoint again.
+///
+/// operationId: redeliver
+pub fn Client.redeliver(c: Client, whk_id: str, evt_id: str, idempotency_key: Option<str>) -> str needs { http.Client, std.sys.Clock } fails { Error } {
+    c.write_json(.Post, "/webhooks/${seg(whk_id)}/deliveries/${seg(evt_id)}/redeliver", .None, idempotency_key, false)?
+}

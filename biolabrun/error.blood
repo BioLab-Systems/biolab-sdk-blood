@@ -1,0 +1,20 @@
+namespace biolabrun;
+
+/// Everything this SDK fails with.
+@derive(Show)
+pub enum Error {
+    /// The client could not be made, for example because no API key was found.
+    Config { message: str },
+    /// The API answered with a status outside 200 to 299. Quote `request_id` when asking for help.
+    Api { status: u16, code: str, message: str, field: Option<str>, request_id: Option<str> },
+    /// No answer came: DNS, connection, TLS or a timeout.
+    Network { message: str },
+    /// The API's answer was not what the contract says, such as a body that is not JSON.
+    Protocol { message: str },
+    /// A downloaded file's CRC32C did not match the one `stat_file` gave.
+    Checksum { expected: str, actual: str },
+    /// A webhook delivery failed verification and must not be trusted.
+    Webhook { message: str },
+    /// A file could not be written.
+    Io { message: str },
+}

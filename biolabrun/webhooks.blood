@@ -1,0 +1,53 @@
+namespace biolabrun;
+
+/// Seconds a webhook timestamp may be from now before it is refused.
+pub const WEBHOOK_TOLERANCE_S: i64 = 300
+
+/// Checks a webhook delivery and returns its body, the event as JSON.
+///
+/// BioLab.run signs as Standard Webhooks describes: HMAC-SHA256 over
+/// `<webhook-id>.<webhook-timestamp>.<raw body>` with the bytes after `whsec_`, sent as one or
+/// more `v1,<base64>` in `webhook-signature`. Pass the three header values and the raw body
+/// exactly as received, and the current Unix time in seconds.
+pub fn verify_webhook(
+    secret: str,
+    msg_id: str,
+    timestamp: str,
+    signatures: str,
+    body: str,
+    now_s: i64,
+    tolerance_s: i64,
+) -> str fails { Error } {
+    let stamp = timestamp.trim()
+    let ts = std.num.parse_i64(stamp) ?? fail .Webhook { message: "webhook-timestamp is not a whole number of seconds" }
+    let gap = if now_s > ts { now_s - ts } else { ts - now_s }
+    // A window on both sides limits replays and refuses a timestamp from a wrong clock.
+    if gap > tolerance_s { fail .Webhook { message: "webhook-timestamp is outside the allowed tolerance" } }
+
+    let encoded = if secret.starts_with("whsec_") { secret[6..secret.len()].clone() } else { secret.clone() }
+    let key = try { std.enc.base64_decode_vec_with(std.bytes.of_str(encoded), .Standard, .Strict)? } catch {
+        std.Malformed { .. } => fail .Webhook { message: "the webhook secret is not valid base64" }
+    }
+    let signed: str = ""
+    signed.push(msg_id)
+    signed.push(".")
+    signed.push(stamp)
+    signed.push(".")
+    signed.push(body)
+    let mac = std.crypto.hmac_sha256(key, std.bytes.of_str(signed))
+    let expected = std.enc.base64_str(mac, .Standard)
+
+    let matched = false
+    for part in signatures.trim().split(" ") {
+        if !part.starts_with("v1,") { continue }
+        let value = part[3..part.len()].clone()
+        // Every candidate is compared in constant time, and the loop never stops early.
+        if std.crypto.ct_eq(std.bytes.of_str(value), std.bytes.of_str(expected)) { matched = true }
+    }
+    if !matched { fail .Webhook { message: "no webhook signature matches" } }
+
+    let c = std.json.Cursor.new(std.bytes.of_str(body))
+    let kind = try { c.kind()? } catch { std.json.Bad { .. } => fail .Webhook { message: "the webhook body is not JSON" } }
+    if !(kind is .Object) { fail .Webhook { message: "the webhook body is not a JSON object" } }
+    body.clone()
+}

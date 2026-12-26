@@ -1,0 +1,11 @@
+/// EXPERIMENTAL. The BioLab.run API client for Blood. Blood is pre-alpha and its TLS is
+/// unaudited, so this package is for trying the API, not for production or patient data.
+Package {
+    name: "biolabrun"
+    version: "0.1.0"
+    src: "."
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
+    ]
+}

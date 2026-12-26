@@ -1,0 +1,302 @@
+namespace contract
+
+// The shared SDK checks (CONTRACT.md) for the Blood SDK, run against testserver/server.py.
+// Usage: BIOLAB_CONTRACT_BASE=http://127.0.0.1:<port> BIOLAB_CONTRACT_ROOT=<repo> blood run
+// Prints one line per check and exits 1 if any check failed.
+
+struct Tally {
+    passed: u64 = 0,
+    failed: u64 = 0,
+}
+
+fn check(mut t: Tally, name: str, ok: bool) needs { std.sys.Stdio } {
+    if ok {
+        t.passed = t.passed + 1
+        std.sys.Stdio.eprintln("ok    $name")
+    } else {
+        t.failed = t.failed + 1
+        std.sys.Stdio.eprintln("FAIL  $name")
+    }
+}
+
+// ---------------------------------------------------------------- JSON helpers
+
+fn walk(c: std.json.Cursor, path: [str]) -> std.json.Cursor fails { std.json.Bad } {
+    loop (i: u64 = 0, cur: std.json.Cursor = c) {
+        if i == path.len() { return cur }
+        continue(i + 1, cur.field(path[i])?)
+    }
+}
+
+fn jstr(json: str, path: [str]) -> str {
+    let bytes = std.bytes.of_str(json)
+    let r: Option<str> = try { walk(std.json.Cursor.new(bytes), path)?.as_str()? }
+    r ?? "<missing>"
+}
+
+fn jnum(json: str, path: [str]) -> u64 {
+    let bytes = std.bytes.of_str(json)
+    let r: Option<u64> = try { walk(std.json.Cursor.new(bytes), path)?.as_u64()? }
+    r ?? 999999
+}
+
+fn jbool(json: str, path: [str]) -> bool {
+    let bytes = std.bytes.of_str(json)
+    let r: Option<bool> = try { walk(std.json.Cursor.new(bytes), path)?.as_bool()? }
+    r ?? false
+}
+
+fn jraw(json: str, path: [str]) -> str {
+    let bytes = std.bytes.of_str(json)
+    let r: Option<str> = try { std.text.from_utf8_slice(walk(std.json.Cursor.new(bytes), path)?.raw()?)? }
+    r ?? "<missing>"
+}
+
+fn ids(items: Vec<str>, key: str) -> str {
+    let out: str = ""
+    for item in items {
+        if !out.is_empty() { out.push(",") }
+        out.push(jstr(item, [key.clone()]))
+    }
+    out
+}
+
+// ---------------------------------------------------------------- stand-in control
+
+fn plain(url: str) -> str needs { http.Client } {
+    let r: Option<str> = try {
+        let req = http.ClientRequest.new(.Get, url)
+        let resp = http.Client.execute(req)?
+        resp.text() ?? ""
+    }
+    r ?? ""
+}
+
+fn reset(base: str) needs { http.Client } {
+    let _ = plain("$base/__control/reset")
+}
+
+fn fail_next(base: str, status: u16, count: u64) needs { http.Client } {
+    let _ = plain("$base/__control/fail?status=$status&count=$count")
+}
+
+// The stand-in's request log, as JSON text of an array.
+fn log_len(base: str) -> u64 needs { http.Client } {
+    let text = plain("$base/__log")
+    let r: Option<u64> = try {
+        let c = std.json.Cursor.new(std.bytes.of_str(text))
+        loop (n: u64 = 0) {
+            let .Some(_) = c.next_elem()? else { break n }
+            continue(n + 1)
+        }
+    }
+    r ?? 0
+}
+
+fn log_entry(base: str, from_end: u64) -> str needs { http.Client } {
+    let text = plain("$base/__log")
+    let n = log_len(base)
+    if n <= from_end { return "{}" }
+    let r: Option<str> = try {
+        let it = std.json.Cursor.new(std.bytes.of_str(text)).index(n - 1 - from_end)?
+        std.text.from_utf8_slice(it.raw()?)?
+    }
+    r ?? "{}"
+}
+
+fn last(base: str) -> str needs { http.Client } { log_entry(base, 0) }
+
+// ---------------------------------------------------------------- error helpers
+
+fn status_of(e: Option<biolabrun.Error>) -> u16 {
+    if e is .Some(.Api { status, .. }) { status } else { 0u16 }
+}
+
+fn code_of(e: Option<biolabrun.Error>) -> str {
+    if e is .Some(.Api { code, .. }) { code.clone() } else { "" }
+}
+
+// ---------------------------------------------------------------- the checks
+
+fn api_checks(mut t: Tally, base: str, root: str) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let v1 = "$base/v1"
+    let made: Option<biolabrun.Client> = try biolabrun.Client.new("blr_test_key")
+    let .Some(c0) = made else { return }
+    let c = c0.with_base_url(v1).with_timeout_ms(10000)
+
+    reset(base)
+    let me = (c.me() ?? "{}")
+    check(mut t, "me: organisation", jstr(me, ["organisation", "slug"]) == "testlab")
+    let e = last(base)
+    check(mut t, "me: bearer key", jstr(e, ["authorization"]) == "Bearer blr_test_key")
+    check(mut t, "me: User-Agent", jstr(e, ["userAgent"]) == "biolab-sdk-blood/0.1.0")
+    check(mut t, "me: path", jstr(e, ["path"]) == "/v1/me")
+
+    reset(base)
+    let page: Option<biolabrun.Page> = try c.list_workspaces(.Some(1), .None)
+    let first_ok = if page is .Some(p) { p.data.len() == 1 && jstr(p.data[0], ["id"]) == "ws_1" && p.next is .Some("p2") } else { false }
+    check(mut t, "list: first page and next", first_ok)
+    check(mut t, "list: limit sent", jraw(last(base), ["query"]) == "{\"limit\": \"1\"}")
+
+    reset(base)
+    let runs = (c.list_runs_all("ws_1", "prj_1") ?? [])
+    check(mut t, "all: runs follow next", ids(runs, "ref") == "R-0001,R-0002")
+    check(mut t, "all: second request sends after", jstr(last(base), ["query", "after"]) == "p2")
+    check(mut t, "all: workspaces", ids((c.list_workspaces_all() ?? []), "id") == "ws_1,ws_2")
+    check(mut t, "all: projects", ((c.list_projects_all("ws_1") ?? [])).len() == 2)
+    check(mut t, "all: samples", ((c.list_samples_all("ws_1", "prj_1") ?? [])).len() == 2)
+    check(mut t, "all: files", ((c.list_files_all("ws_1", "prj_1", "result", .None) ?? [])).len() == 2)
+    check(mut t, "all: deliveries", ((c.list_deliveries_all("whk_1") ?? [])).len() == 2)
+    check(mut t, "all: webhooks", ((c.list_webhooks_all() ?? [])).len() == 1)
+    check(mut t, "all: events", ids((c.list_events_all(.None, .None) ?? []), "id") == "evt_1,evt_2")
+
+    let ev: Option<biolabrun.Page> = try c.list_events(.None, .None, .Some("run.finished"))
+    check(mut t, "events: last", if ev is .Some(p) { p.last is .Some("evt_1") && p.next is .Some("p2") } else { false })
+
+    reset(base)
+    let run = (c.get_run("R 1/2?x") ?? "{}")
+    check(mut t, "path parameter encoded", jstr(last(base), ["path"]) == "/v1/runs/R%201%2F2%3Fx" && jstr(run, ["ref"]) == "R%201%2F2%3Fx")
+
+    let st = (c.stat_file("ws_1", "prj_1", "result", "out/a b&c.txt") ?? "{}")
+    check(mut t, "query parameters encoded", jstr(st, ["path"]) == "out/a b&c.txt" && jstr(last(base), ["query", "path"]) == "out/a b&c.txt")
+    check(mut t, "sample by code", jstr((c.get_sample_by_code("ws_1", "prj_1", "S-0009") ?? "{}"), ["code"]) == "S-0009")
+    let link = (c.link_file("ws_1", "prj_1", "result", "x", .Some(5)) ?? "{}")
+    check(mut t, "link file", jstr(link, ["url"]) == "https://storage.example.com/signed" && jstr(last(base), ["query", "expiresMinutes"]) == "5")
+
+    reset(base)
+    let reg = (c.register_sample("ws_1", "prj_1", "LAB-42", .Some("Exome"), .None) ?? "{}")
+    let le = last(base)
+    check(mut t, "register sample", jbool(reg, ["created"]) && jstr(reg, ["sample", "code"]) == "LAB-42"
+        && jstr(le, ["method"]) == "POST" && jstr(le, ["body", "analysis"]) == "Exome")
+
+    // Errors.
+    let nf: Option<biolabrun.Error> = try { let _ = c.get_workspace("ws_missing")?; .None } catch { err => .Some(err) }
+    let nf_ok = if nf is .Some(.Api { status, code, message, request_id, .. }) {
+        status == 404u16 && code == "not_found" && message == "No such record." && request_id is .Some("req_test")
+    } else { false }
+    check(mut t, "404 becomes Error.Api", nf_ok)
+
+    let made_wrong: Option<biolabrun.Client> = try biolabrun.Client.new("blr_wrong_secret")
+    let .Some(w0) = made_wrong else { return }
+    let wrong = w0.with_base_url(v1)
+    let wk: Option<biolabrun.Error> = try { let _ = wrong.me()?; .None } catch { err => .Some(err) }
+    check(mut t, "401 unauthorized", status_of(wk) == 401u16 && code_of(wk) == "unauthorized")
+    check(mut t, "error text leaves the key out", !(std.text.show(wk).contains("blr_wrong_secret")))
+
+    // Retries.
+    reset(base)
+    fail_next(base, 429u16, 2)
+    check(mut t, "retry: 429 twice then ok", jstr((c.me() ?? "{}"), ["organisation", "id"]) == "org_1" && log_len(base) == 3)
+
+    reset(base)
+    fail_next(base, 503u16, 3)
+    check(mut t, "retry: 503 three times then ok", jstr((c.get_project("ws_1", "prj_1") ?? "{}"), ["id"]) == "prj_1" && log_len(base) == 4)
+
+    reset(base)
+    fail_next(base, 500u16, 4)
+    let gave_up: Option<biolabrun.Error> = try { let _ = c.me()?; .None } catch { err => .Some(err) }
+    check(mut t, "retry: gives up after 3", status_of(gave_up) == 500u16 && log_len(base) == 4)
+
+    reset(base)
+    fail_next(base, 429u16, 2)
+    let off = c.clone().with_max_retries(0)
+    let no_retry: Option<biolabrun.Error> = try { let _ = off.me()?; .None } catch { err => .Some(err) }
+    check(mut t, "retry: off with 0", status_of(no_retry) == 429u16 && code_of(no_retry) == "rate_limited" && log_len(base) == 1)
+
+    reset(base)
+    fail_next(base, 503u16, 1)
+    let post: Option<biolabrun.Error> = try { let _ = c.create_webhook("LIMS", "https://example.com/hook", "[\"run.finished\"]", .None, .None)?; .None } catch { err => .Some(err) }
+    check(mut t, "retry: POST without idempotency key is not repeated", status_of(post) == 503u16 && log_len(base) == 1)
+
+    reset(base)
+    fail_next(base, 503u16, 1)
+    let whk = (c.create_webhook("LIMS", "https://example.com/hook", "[\"run.finished\"]", .Some("{\"workspaceIds\":[\"ws_1\"]}"), .Some("idem-1")) ?? "{}")
+    let le = last(base)
+    check(mut t, "retry: POST with idempotency key is repeated", jstr(whk, ["secret"]).starts_with("whsec_") && log_len(base) == 2
+        && jstr(le, ["idempotencyKey"]) == "idem-1" && jstr(le, ["body", "links", "workspaceIds"]) == "<missing>" && jraw(le, ["body", "links"]).contains("ws_1"))
+
+    reset(base)
+    fail_next(base, 429u16, 1)
+    let up = biolabrun.UploadFile { area: "drive", size: 5, crc32c: "9a71bb4c", sha256: "0000000000000000000000000000000000000000000000000000000000000000", path: .Some("in/a.txt") }
+    let started = (c.start_upload("ws_1", "prj_1", up, .None) ?? "{}")
+    check(mut t, "retry: safe POST (startUpload) is repeated", jstr(started, ["state"]) == "uploading" && jnum(started, ["offset"]) == 0 && log_len(base) == 2)
+
+    // Uploads.
+    let sf = biolabrun.UploadFile { area: "sample", size: 5, crc32c: "9a71bb4c", sha256: "0000000000000000000000000000000000000000000000000000000000000000", code: .Some("S-0001"), name: .Some("S-0001_R1.fastq.gz") }
+    let resumed = (c.resume_upload("ws_1", "prj_1", sf, "trf_9", .None) ?? "{}")
+    check(mut t, "upload: resume", jstr(resumed, ["transferId"]) == "trf_9" && jnum(resumed, ["offset"]) == 2)
+    let sf2 = biolabrun.UploadFile { area: "sample", size: 5, crc32c: "9a71bb4c", sha256: "0000000000000000000000000000000000000000000000000000000000000000", code: .Some("S-0001"), name: .Some("S-0001_R1.fastq.gz") }
+    let done = (c.confirm_upload("ws_1", "prj_1", sf2, "trf_9", .None) ?? "{}")
+    check(mut t, "upload: confirm", jstr(done, ["state"]) == "complete" && jbool(done, ["ready"]) && jstr(last(base), ["body", "name"]) == "S-0001_R1.fastq.gz")
+    let bad = biolabrun.UploadFile { area: "drive", size: 1, crc32c: "00000000", sha256: "0000000000000000000000000000000000000000000000000000000000000000" }
+    let refused: Option<biolabrun.Error> = try { let _ = c.start_upload("ws_1", "prj_1", bad, .None)?; .None } catch { err => .Some(err) }
+    check(mut t, "upload: drive without path refused", refused is .Some(.Config { .. }))
+
+    // Webhook endpoints.
+    check(mut t, "webhook: get", jstr((c.get_webhook("whk_1") ?? "{}"), ["health", "state"]) == "healthy")
+    let upd = (c.update_webhook("whk_1", "{\"name\":\"New\",\"enabled\":false}", .None) ?? "{}")
+    check(mut t, "webhook: update", jstr(upd, ["name"]) == "New" && jstr(last(base), ["method"]) == "PATCH")
+    let del: Option<u8> = try { c.delete_webhook("whk_1")?; 1u8 }
+    check(mut t, "webhook: delete", del.is_some() && jstr(last(base), ["method"]) == "DELETE")
+    check(mut t, "webhook: test event", jstr((c.send_test_event("whk_1", .None) ?? "{}"), ["eventId"]) == "evt_test")
+    check(mut t, "webhook: rotate secret", jstr((c.rotate_webhook_secret("whk_1", .None) ?? "{}"), ["secret"]).starts_with("whsec_B"))
+    let red = (c.redeliver("whk_1", "evt_7", .None) ?? "{}")
+    check(mut t, "webhook: redeliver", jstr(red, ["eventId"]) == "evt_7" && jstr(last(base), ["path"]) == "/v1/webhooks/whk_1/deliveries/evt_7/redeliver")
+
+    // Downloads.
+    reset(base)
+    let part = (c.download_file("ws_1", "prj_1", "result", "out/file1.txt", "1700000000000000", 1, 3) ?? [])
+    let le = last(base)
+    check(mut t, "download: one range", (std.text.from_utf8_slice(part) ?? "") == "ell" && jstr(le, ["range"]) == "bytes=1-3" && jstr(le, ["query", "generation"]) == "1700000000000000")
+
+    reset(base)
+    let dest = "$root/.contract-download.txt"
+    let info = (c.download_to("ws_1", "prj_1", "result", "out/file1.txt", dest, 2) ?? "{}")
+    let written = (std.sys.Fs.read_text(dest) ?? "")
+    check(mut t, "download: whole file in 2-byte ranges, CRC32C checked", written == "hello" && jstr(info, ["crc32c"]) == "9a71bb4c"
+        && jstr(log_entry(base, 2), ["range"]) == "bytes=0-1" && jstr(log_entry(base, 0), ["range"]) == "bytes=4-4")
+    let _ = try std.sys.Fs.remove(dest)
+}
+
+fn webhook_checks(mut t: Tally, root: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let text = (std.sys.Fs.read_text("$root/testdata/webhooks.json") ?? "")
+    let cases: Option<Vec<str>> = try {
+        let all = std.json.Cursor.new(std.bytes.of_str(text)).field("cases")?
+        let out: Vec<str> = []
+        loop {
+            let .Some(it) = all.next_elem()? else { break }
+            out.push(std.text.from_utf8_slice(it.raw()?)?)
+            continue
+        }
+        out
+    }
+    let list = cases ?? []
+    check(mut t, "webhooks: cases read", list.len() > 3)
+    for case in list {
+        let got: Option<str> = try biolabrun.verify_webhook(
+            jstr(case, ["secret"]),
+            jstr(case, ["id"]),
+            jraw(case, ["timestamp"]),
+            jstr(case, ["signature"]),
+            jstr(case, ["body"]),
+            jnum(case, ["now"]).to_i64(),
+            biolabrun.WEBHOOK_TOLERANCE_S,
+        )
+        let want = jbool(case, ["valid"])
+        check(mut t, "webhook case: ${jstr(case, ["name"])}", got.is_some() == want)
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    let base = std.sys.Env.var("BIOLAB_CONTRACT_BASE") ?? "http://127.0.0.1:8080"
+    let root = std.sys.Env.var("BIOLAB_CONTRACT_ROOT") ?? ".."
+    let t = Tally {}
+    webhook_checks(mut t, root)
+    provide { std.sys.Host, http.DnsLookup } {
+        provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+            api_checks(mut t, base, root)
+        }
+    }
+    std.sys.Stdio.eprintln("${t.passed} passed, ${t.failed} failed")
+    if t.failed == 0 { 0u8 } else { 1u8 }
+}

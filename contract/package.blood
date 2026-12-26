@@ -1,0 +1,11 @@
+/// Runs the shared contract checks of every BioLab.run SDK against the stand-in API.
+Package {
+    name: "contract"
+    version: "0.1.0"
+    src: "."
+    entry: "contract.main"
+    deps: [
+        Dep { name: "biolabrun", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] },
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
+    ]
+}

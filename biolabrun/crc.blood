@@ -1,0 +1,13 @@
+namespace biolabrun;
+
+/// Lowercase hex of a CRC32C, big-endian, as the API's `crc32c` fields are.
+pub fn crc32c_hex(crc: u32) -> str {
+    let digits = "0123456789abcdef"
+    let out: str = ""
+    for i in 0..8 {
+        let shift = (7 - i) * 4
+        let nibble = ((crc >> shift.to_u32()) & 15u32).to_u64()
+        out.push(digits[nibble..nibble + 1].clone())
+    }
+    out
+}
